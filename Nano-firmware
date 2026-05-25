@@ -1,0 +1,170 @@
+#include <Servo.h>
+#include <SoftwareSerial.h>
+
+// Control link on pins 10 (RX) and 11 (TX)
+// Keep pins 0/1 free for USB serial debugging
+SoftwareSerial controlSerial(10, 11);
+
+// --- Protocol constants ---
+#define CMD_SET_SERVO   0x01
+#define CMD_SET_DIGITAL 0x02
+#define CMD_READ_DIGITAL 0x03
+#define CMD_READ_ANALOG  0x04
+#define CMD_ACK         0x05
+#define CMD_ERR         0x06
+
+#define FRAME_START     0xAA
+#define FRAME_END       0xFF
+#define MAX_SERVOS      6
+
+// --- Servo setup ---
+// Assign servo channels to PWM-capable pins
+const uint8_t SERVO_PINS[MAX_SERVOS] = {3, 5, 6, 9, 2, 4};
+Servo servos[MAX_SERVOS];
+
+// --- Frame parser state ---
+enum ParseState { WAIT_START, READ_CMD, READ_PIN, READ_VALUE, READ_CRC, WAIT_END };
+ParseState parseState = WAIT_START;
+
+uint8_t rxCmd, rxPin, rxValue, rxCrc;
+
+// --- CRC (simple XOR checksum) ---
+uint8_t calcCRC(uint8_t cmd, uint8_t pin, uint8_t value) {
+  return cmd ^ pin ^ value;
+}
+
+// --- Send ACK or ERR back to controller ---
+void sendResponse(uint8_t responseCmd, uint8_t pin, uint8_t value) {
+  uint8_t crc = calcCRC(responseCmd, pin, value);
+  controlSerial.write(FRAME_START);
+  controlSerial.write(responseCmd);
+  controlSerial.write(pin);
+  controlSerial.write(value);
+  controlSerial.write(crc);
+  controlSerial.write(FRAME_END);
+}
+
+// --- Command handlers ---
+void handleSetServo(uint8_t pin, uint8_t angle) {
+  if (pin >= MAX_SERVOS || angle > 180) {
+    sendResponse(CMD_ERR, pin, angle);
+    return;
+  }
+  servos[pin].write(angle);
+  Serial.print("Servo ch");
+  Serial.print(pin);
+  Serial.print(" -> ");
+  Serial.println(angle);
+  sendResponse(CMD_ACK, pin, angle);
+}
+
+void handleSetDigital(uint8_t pin, uint8_t state) {
+  // Protect servo pins and serial pins from being clobbered
+  if (pin <= 1 || pin == 10 || pin == 11) {
+    sendResponse(CMD_ERR, pin, state);
+    return;
+  }
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, state ? HIGH : LOW);
+  Serial.print("Digital pin ");
+  Serial.print(pin);
+  Serial.println(state ? " HIGH" : " LOW");
+  sendResponse(CMD_ACK, pin, state);
+}
+
+void handleReadDigital(uint8_t pin) {
+  if (pin <= 1 || pin == 10 || pin == 11) {
+    sendResponse(CMD_ERR, pin, 0);
+    return;
+  }
+  pinMode(pin, INPUT);
+  uint8_t val = digitalRead(pin);
+  sendResponse(CMD_ACK, pin, val);
+}
+
+void handleReadAnalog(uint8_t pin) {
+  // pin here is A0–A5 expressed as 0–5
+  if (pin > 5) {
+    sendResponse(CMD_ERR, pin, 0);
+    return;
+  }
+  // Analog read gives 0–1023; scale to 0–255 to fit in one byte
+  uint8_t val = analogRead(A0 + pin) >> 2;
+  sendResponse(CMD_ACK, pin, val);
+}
+
+// --- Frame parser (called every loop) ---
+void processIncoming() {
+  while (controlSerial.available()) {
+    uint8_t byte = controlSerial.read();
+
+    switch (parseState) {
+      case WAIT_START:
+        if (byte == FRAME_START) parseState = READ_CMD;
+        break;
+
+      case READ_CMD:
+        rxCmd = byte;
+        parseState = READ_PIN;
+        break;
+
+      case READ_PIN:
+        rxPin = byte;
+        parseState = READ_VALUE;
+        break;
+
+      case READ_VALUE:
+        rxValue = byte;
+        parseState = READ_CRC;
+        break;
+
+      case READ_CRC:
+        rxCrc = byte;
+        parseState = WAIT_END;
+        break;
+
+      case WAIT_END:
+        if (byte == FRAME_END) {
+          // Validate CRC before acting
+          if (rxCrc == calcCRC(rxCmd, rxPin, rxValue)) {
+            switch (rxCmd) {
+              case CMD_SET_SERVO:   handleSetServo(rxPin, rxValue);   break;
+              case CMD_SET_DIGITAL: handleSetDigital(rxPin, rxValue); break;
+              case CMD_READ_DIGITAL: handleReadDigital(rxPin);        break;
+              case CMD_READ_ANALOG:  handleReadAnalog(rxPin);         break;
+              default:
+                sendResponse(CMD_ERR, rxCmd, 0);
+                break;
+            }
+          } else {
+            Serial.println("CRC mismatch - dropping frame");
+            sendResponse(CMD_ERR, 0, 0);
+          }
+        } else {
+          // Unexpected byte where END should be - resync
+          Serial.println("Framing error - resyncing");
+        }
+        parseState = WAIT_START;
+        break;
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);         // Debug output via USB
+  controlSerial.begin(9600);    // Control link - 9600 is safe for SoftwareSerial
+
+  // Attach all servo channels
+  for (uint8_t i = 0; i < MAX_SERVOS; i++) {
+    servos[i].attach(SERVO_PINS[i]);
+    servos[i].write(90);        // Start centered
+  }
+
+  Serial.println("Nano servo listener ready.");
+  Serial.println("Channels: 0-5 mapped to pins 3,5,6,9,2,4");
+}
+
+void loop() {
+  processIncoming();
+  // You can add other non-blocking tasks here safely
+}
